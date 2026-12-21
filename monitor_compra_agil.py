@@ -10,14 +10,15 @@ TICKET = os.environ.get("MP_TICKET", "").strip()
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
-# Filtros base para Comercial Parritz SpA
 MAX_BUDGET = int(os.environ.get("MAX_BUDGET", "1200000"))
 PRIORITY_UNITS = set(
     u.strip() for u in os.environ.get("PRIORITY_UNITS", "752,1230626,1393093,1216058").split(",") if u.strip()
 )
-REGION_HINTS = ["los lagos", "chiloé", "chiloe", "castro", "ancud", "quellón", "quellon",
-                "dalcahue", "chonchi", "quemchi", "quinchao", "curaco", "puqueldón",
-                "puqueldon", "queilén", "queilen", "puerto montt", "osorno", "puerto varas"]
+REGION_HINTS = [
+    "los lagos", "chiloé", "chiloe", "castro", "ancud", "quellón", "quellon",
+    "dalcahue", "chonchi", "quemchi", "quinchao", "curaco", "puqueldón",
+    "puqueldon", "queilén", "queilen", "puerto montt", "osorno", "puerto varas"
+]
 
 
 def load_seen():
@@ -33,7 +34,6 @@ def load_seen():
 
 
 def save_seen(seen):
-    # Mantiene solo los últimos 3000 códigos para que el archivo no crezca sin límite
     recent = sorted(seen)[-3000:]
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(recent, f, ensure_ascii=False, indent=2)
@@ -57,14 +57,42 @@ def send_telegram(text):
     resp.raise_for_status()
 
 
+def extract_items(data):
+    """Extrae de forma segura la lista de Compras Ágiles desde la respuesta de API V2."""
+    if isinstance(data, list):
+        return [x for x in data if isinstance(x, dict)]
+    if not isinstance(data, dict):
+        return []
+
+    print("Claves raíz API:", list(data.keys()))
+    payload = data.get("payload")
+    if isinstance(payload, list):
+        return [x for x in payload if isinstance(x, dict)]
+    if isinstance(payload, dict):
+        print("Claves payload API:", list(payload.keys()))
+        for key in ("resultados", "items", "datos", "data", "registros", "compras", "cotizaciones", "listado"):
+            val = payload.get(key)
+            if isinstance(val, list):
+                return [x for x in val if isinstance(x, dict)]
+        # Búsqueda automática de cualquier lista de diccionarios dentro de payload
+        for val in payload.values():
+            if isinstance(val, list) and val and isinstance(val[0], dict):
+                return [x for x in val if isinstance(x, dict)]
+
+    for key in ("resultados", "items", "datos", "data", "registros"):
+        val = data.get(key)
+        if isinstance(val, list):
+            return [x for x in val if isinstance(x, dict)]
+    return []
+
+
 def fetch_opportunities():
     if not TICKET:
         raise RuntimeError("Falta el secreto MP_TICKET.")
-    # Ventana de 25 min para un cron de cada 15 min
     resp = requests.get(
         API_URL,
         headers={"ticket": TICKET},
-        params={"ttl_cambio_ms": 1500000},
+        params={"ttl_cambio_ms": 1500000, "estado": "publicada"},
         timeout=30,
     )
     if resp.status_code == 429:
@@ -72,9 +100,10 @@ def fetch_opportunities():
         return []
     resp.raise_for_status()
     data = resp.json()
-    if isinstance(data, list):
-        return data
-    return data.get("payload") or data.get("resultados") or data.get("data") or []
+    items = extract_items(data)
+    if items:
+        print("Ejemplo claves item[0]:", list(items[0].keys()))
+    return items
 
 
 def format_clp(val):
@@ -84,19 +113,45 @@ def format_clp(val):
         return str(val)
 
 
+def get_text_field(item, *keys, default=""):
+    for k in keys:
+        val = item.get(k)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        if isinstance(val, dict):
+            for sub in ("nombre", "razon_social", "descripcion", "region", "comuna"):
+                sv = val.get(sub)
+                if isinstance(sv, str) and sv.strip():
+                    return sv.strip()
+    return default
+
+
+def clean_html(text):
+    return str(text or "").replace("<", "").replace(">", "").replace("&", "y")
+
+
 def passes_filters(item):
-    codigo = str(item.get("codigo") or item.get("id") or "").strip()
+    codigo = str(item.get("codigo") or item.get("codigo_externo") or item.get("id") or "").strip()
     if not codigo:
         return False
+
     estado = str(item.get("estado") or "").lower()
     if estado and estado != "publicada":
         return False
 
-    unit = str(item.get("codigo_unidad") or (codigo.split("-")[0] if "-" in codigo else ""))
+    org_obj = item.get("organismo")
+    unit_from_org = str(org_obj.get("codigo_unidad") or "") if isinstance(org_obj, dict) else ""
+    unit = str(item.get("codigo_unidad") or unit_from_org or (codigo.split("-")[0] if "-" in codigo else ""))
     if unit in PRIORITY_UNITS:
         return True
 
-    monto_raw = item.get("monto_disponible") or item.get("presupuesto") or 0
+    monto_raw = (
+        item.get("monto_disponible")
+        or item.get("monto_estimado")
+        or item.get("presupuesto")
+        or item.get("monto")
+        or 0
+    )
     try:
         monto = float(monto_raw)
     except (ValueError, TypeError):
@@ -105,11 +160,8 @@ def passes_filters(item):
     if monto > MAX_BUDGET > 0:
         return False
 
-    blob = " ".join(str(item.get(k) or "") for k in ("region", "comuna", "organismo", "nombre", "descripcion")).lower()
-    if any(hint in blob for hint in REGION_HINTS):
-        return True
-
-    return False
+    blob = json.dumps(item, ensure_ascii=False).lower()
+    return any(hint in blob for hint in REGION_HINTS)
 
 
 def main():
@@ -119,25 +171,35 @@ def main():
     if is_test:
         send_telegram(
             "✅ <b>Radar Mercado Público activo</b>\n"
-            "Tu bot de Telegram está conectado correctamente. Desde ahora te avisaré apenas aparezca una Compra Ágil nueva que cumpla tus filtros."
+            "Tu bot de Telegram y la API de ChileCompra están conectados."
         )
 
     items = fetch_opportunities()
     sent = 0
     for item in items:
-        codigo = str(item.get("codigo") or item.get("id") or "").strip()
+        if not isinstance(item, dict):
+            continue
+        codigo = str(item.get("codigo") or item.get("codigo_externo") or item.get("id") or "").strip()
         if not codigo or codigo in seen:
             continue
+
         if passes_filters(item):
-            nombre = str(item.get("nombre") or item.get("titulo") or "Sin título").replace("<", "").replace(">", "")
-            org = str(item.get("organismo") or "Organismo público").replace("<", "").replace(">", "")
-            comuna = str(item.get("comuna") or item.get("region") or "").replace("<", "").replace(">", "")
-            monto = format_clp(item.get("monto_disponible") or item.get("presupuesto") or 0)
-            cierre = str(item.get("fecha_cierre") or item.get("cierre") or "Ver en portal")
+            nombre = clean_html(get_text_field(item, "nombre", "titulo", "descripcion", default="Sin título"))
+            org = clean_html(get_text_field(item, "organismo", "nombre_organismo", "comprador", default="Organismo público"))
+            comuna = clean_html(get_text_field(item, "comuna", "region", "ubicacion", default=""))
+            monto = format_clp(
+                item.get("monto_disponible")
+                or item.get("monto_estimado")
+                or item.get("presupuesto")
+                or item.get("monto")
+                or 0
+            )
+            fechas = item.get("fechas") if isinstance(item.get("fechas"), dict) else {}
+            cierre = clean_html(fechas.get("fecha_cierre") or item.get("fecha_cierre") or item.get("cierre") or "Ver en portal")
 
             msg = (
                 f"🚨 <b>Nueva Compra Ágil</b>\n"
-                f"<b>Código:</b> <code>{codigo}</code>\n"
+                f"<b>Código:</b> <code>{clean_html(codigo)}</code>\n"
                 f"<b>Requerimiento:</b> {nombre}\n"
                 f"<b>Organismo:</b> {org}\n"
                 f"<b>Presupuesto:</b> {monto}\n"
